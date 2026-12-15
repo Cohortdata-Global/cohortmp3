@@ -1,0 +1,2 @@
+# Optional: free offline speech-to-text, only needed when DEEPGRAM_API_KEY is empty
+faster-whisper

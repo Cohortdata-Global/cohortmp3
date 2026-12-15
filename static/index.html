@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>CohortMP3 Collection Platform</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#f6f5f2;--card:#fff;--ink:#1d1d1b;--mut:#6b6a66;--line:#e4e2dc;--acc:#1f5eff;--ok:#178a4b;--warn:#b26b00;--err:#c0392b}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;background:var(--bg);color:var(--ink)}
+header{padding:16px 28px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:14px;background:var(--card);flex-wrap:wrap}
+header h1{font-size:18px;margin:0}#cfg{margin-left:auto;font-size:12px;color:var(--mut);text-align:right}
+main{display:grid;grid-template-columns:340px 1fr;gap:20px;padding:20px 28px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px}
+#drop{border:2px dashed #c9c6bd;border-radius:10px;padding:26px;text-align:center;color:var(--mut);cursor:pointer}
+#drop.over{border-color:var(--acc);background:#eef3ff;color:var(--acc)}
+button{font:inherit;border:1px solid var(--line);background:#fff;border-radius:7px;padding:6px 12px;cursor:pointer}
+button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
+.job{padding:10px;border-radius:8px;cursor:pointer;border:1px solid transparent}.job:hover{background:#f1efea}.job.sel{border-color:var(--acc)}
+.job b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.st{font-size:12px;color:var(--mut)}
+.pill{font-size:11px;padding:1px 7px;border-radius:9px;background:#eee;white-space:nowrap}.review{background:#fff4e0;color:var(--warn)}.approved{background:#e3f5ea;color:var(--ok)}.error{background:#fde7e4;color:var(--err)}.running,.queued{background:#e8eeff;color:var(--acc)}
+.cam{background:#fde7e4;color:var(--err)}.warnbox{background:#fff4e0;color:#7a4a00;border-radius:8px;padding:8px 12px;font-size:13px;margin-bottom:12px}
+table{width:100%;border-collapse:collapse}td,th{padding:8px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}th{font-size:12px;color:var(--mut);font-weight:500}
+tr.camrow td{background:#fff8f7}
+audio{height:32px;width:220px}input.t{width:70px;font:12px ui-monospace,monospace;padding:3px}
+.stats{display:flex;gap:24px;margin:6px 0 10px;flex-wrap:wrap}.stats div b{display:block;font-size:20px}.stats div span{color:var(--mut);font-size:12px}
+.mut{color:var(--mut)}h2{font-size:15px;margin:0 0 4px}code{font-size:12px;background:#f1efea;padding:1px 5px;border-radius:4px;word-break:break-all}
+</style></head><body>
+<header><h1>CohortMP3 Collection Platform</h1><span class="mut">video → per-patient WAV + transcripts + Excel</span><div id="cfg"></div></header>
+<main>
+ <section>
+  <div class="card">
+   <div id="drop">Drop videos here<br><small>or click to choose · MP4 / MKV / WEBM / MOV</small></div>
+   <input id="fi" type="file" multiple accept="video/*,audio/*" hidden>
+   <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+    <button onclick="scan()">Scan inbox folder</button><button onclick="master()">Rebuild master Excel</button></div>
+   <div id="upl" class="st" style="margin-top:8px"></div>
+  </div>
+  <div class="card" style="margin-top:14px"><h2>Jobs on this computer</h2><div id="jobs" class="mut">No jobs yet.</div></div>
+ </section>
+ <section class="card" id="detail"><p class="mut">Select a job to review its patient files.</p></section>
+</main>
+<script>
+const $=s=>document.querySelector(s);let sel=null,cur=null;
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmt=s=>{s=Math.round(s||0);return [s/3600|0,(s%3600)/60|0,s%60].map(x=>String(x).padStart(2,'0')).join(':')};
+const sec=t=>t.split(':').reduce((a,b)=>a*60+ +b,0);
+const drop=$('#drop'),fi=$('#fi');
+drop.onclick=()=>fi.click();fi.onchange=()=>up(fi.files);
+drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};drop.ondragleave=()=>drop.classList.remove('over');
+drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');up(e.dataTransfer.files)};
+async function cfg(){const c=await (await fetch('/api/config')).json();
+ $('#cfg').innerHTML=`${esc(c.person)} <b>(${esc(c.code)})</b> · saving to <code>${esc(c.data_root)}</code><br>
+ Deepgram ${c.deepgram?'✓':'✗'} · Claude ${c.claude?'✓':'✗'} · ${esc(c.format)}`;
+ if(!c.person_set||!c.data_root_exists||!c.claude) $('main').insertAdjacentHTML('beforebegin',`<div class="warnbox" style="margin:16px 28px 0">
+ ${!c.person_set?'Set <code>PERSON_NAME</code> and <code>PERSON_CODE</code> (your initials) in <code>.env</code>. ':''}
+ ${!c.data_root_exists?'The output folder does not exist yet; it will be created. For the team, set <code>DATA_ROOT</code> to the synced shared folder. ':''}
+ ${!c.claude?'No <code>ANTHROPIC_API_KEY</code>: patient cuts will be rough. ':''}Restart the app after editing <code>.env</code>.</div>`)}
+function up(files){const fd=new FormData();for(const f of files)fd.append('files',f);
+ const x=new XMLHttpRequest();x.open('POST','/api/upload');
+ x.upload.onprogress=e=>$('#upl').textContent=`Uploading… ${Math.round(e.loaded/e.total*100)}%`;
+ x.onload=()=>{$('#upl').textContent='Queued.';load()};x.send(fd)}
+async function scan(){const r=await (await fetch('/api/scan',{method:'POST'})).json();$('#upl').textContent=`${r.jobs.length} file(s) queued from inbox.`;load()}
+async function master(){$('#upl').textContent='Rebuilding master Excel…';const r=await (await fetch('/api/master',{method:'POST'})).json();
+ $('#upl').textContent=`master_metadata.xlsx: ${r.patients} patients, ${r.camera_excluded} camera-excluded.`}
+async function load(){const js=await (await fetch('/api/jobs')).json();
+ $('#jobs').innerHTML=js.length?js.map(j=>`<div class="job ${j.id==sel?'sel':''}" onclick="open_('${j.id}')"><b>${j.video_id?esc(j.video_id)+' · ':''}${esc(j.file)}</b>
+ <span class="pill ${j.state}">${j.state}</span> <span class="st">${esc(j.step||'')}${j.patients?` · ${j.patients} patients`:''}${j.camera?` · ${j.camera} camera`:''}</span></div>`).join(''):'No jobs yet.';
+ if(sel&&cur&&['running','queued'].includes(cur.status.state))open_(sel,true)}
+async function open_(id,quiet){sel=id;cur=await (await fetch('/api/jobs/'+id)).json();render();if(!quiet)load()}
+function render(){const {status:s,manifest:m,segments:g}=cur;
+ if(!m||!g){$('#detail').innerHTML=`<h2>${esc(s.file)}</h2><p class="mut">${s.state}: ${esc(s.step)}</p>`+
+   (s.state==='error'?`<button class="pri" onclick="retry()">Retry</button> <span class="st">reuses the finished transcript, no extra Deepgram cost</span>`:'');return}
+ const byP={};g.consultations.forEach(c=>(byP[c.patient]=byP[c.patient]||[]).push(c));
+ Object.values(byP).forEach(a=>a.sort((x,y)=>x.start-y.start));
+ const legacy=!m.video_id, cams=m.patients.filter(p=>p.camera).length;
+ $('#detail').innerHTML=`<div style="display:flex;justify-content:space-between;align-items:start;gap:12px;flex-wrap:wrap"><div>
+ <h2>${m.video_id?esc(m.video_id)+' · ':''}${esc(m.source)}</h2><span class="pill ${s.state}">${s.state}</span>
+ ${m.video_dir?`<div class="st" style="margin-top:6px">Folder: <code>${esc(m.video_dir)}</code></div>`:''}</div>
+ <div style="display:flex;gap:8px;flex-wrap:wrap"><button onclick="save()">${legacy?'Convert to new folders':'Re-cut with edits'}</button>
+ <a href="/api/jobs/${sel}/zip"><button>Client ZIP</button></a><button class="pri" onclick="approve()">Approve</button></div></div>
+ ${legacy?'<div class="warnbox" style="margin-top:10px">Made with the first version. Click <b>Convert to new folders</b> to create audio / transcripts / metadata / camera_excluded and the Excel files.</div>':''}
+ <div class="stats"><div><b>${m.delivered??m.patients.length}</b><span>patients for client</span></div>
+ <div><b>${cams}</b><span>camera, kept aside</span></div><div><b>${fmt(m.source_seconds)}</b><span>source</span></div>
+ <div><b>${fmt(m.kept_seconds)}</b><span>delivered audio</span></div><div><b>${(m.excluded||[]).length}</b><span>cut-out sections</span></div></div>
+ <table><tr><th>Patient</th><th>Name / doctor</th><th>Topic</th><th>Ranges in video (edit to fix)</th><th>Listen</th><th></th></tr>
+ ${m.patients.map(p=>`<tr class="${p.camera?'camrow':''}"><td><b>${esc(p.patient_id||'#'+p.patient)}</b>
+   ${p.camera?`<div><span class="pill cam" title="${esc(p.camera_words)}">camera: ${esc(p.camera_words)}</span></div>`:''}</td>
+ <td>${esc(p.patient_name||'')}<div class="st">${esc(p.doctor_name||'')}</div></td>
+ <td>${esc(p.topic||p.summary||'')}<div class="st">${fmt(p.seconds)}</div></td>
+ <td>${(byP[p.patient]||[]).map((c,k)=>`<div><input class="t" data-p="${p.patient}" data-k="${k}" data-f="start" value="${fmt(c.start)}"> – <input class="t" data-p="${p.patient}" data-k="${k}" data-f="end" value="${fmt(c.end)}"></div>`).join('')}</td>
+ <td><audio controls preload="none" src="/api/jobs/${sel}/file/${p.file}"></audio></td>
+ <td><a href="/api/jobs/${sel}/file/${p.transcript||p.file.replace(/\.(mp3|wav)$/,'.txt')}" target="_blank">transcript</a></td></tr>`).join('')}</table>`}
+async function save(){const g=cur.segments,byP={};g.consultations.forEach(c=>(byP[c.patient]=byP[c.patient]||[]).push(c));
+ Object.values(byP).forEach(a=>a.sort((x,y)=>x.start-y.start));
+ document.querySelectorAll('input.t').forEach(i=>byP[i.dataset.p][i.dataset.k][i.dataset.f]=sec(i.value));
+ $('#detail').insertAdjacentHTML('afterbegin','<p class="mut">Cutting files and updating Excel… (about 30 s)</p>');
+ const r=await fetch(`/api/jobs/${sel}/segments`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(g)});
+ if(!r.ok)alert('Re-cut failed: '+(await r.text()).slice(0,300));open_(sel)}
+async function retry(){await fetch(`/api/jobs/${sel}/retry`,{method:'POST'});open_(sel);load()}
+async function approve(){await fetch(`/api/jobs/${sel}/approve`,{method:'POST'});open_(sel);load()}
+cfg();load();setInterval(load,4000);
+</script></body></html>

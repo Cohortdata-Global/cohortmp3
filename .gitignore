@@ -1,0 +1,23 @@
+# secrets - NEVER commit
+.env
+
+# local environment
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# media + working data (huge, and contains patient audio)
+inbox/
+jobs/
+CohortMP3_Data/
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.avi
+*.wav
+*.mp3
+*.m4a
+*.zip
+*.xlsx
