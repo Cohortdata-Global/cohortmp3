@@ -15,7 +15,7 @@ Video (MP4/MKV/WEBM...) ->
          camera_excluded/  audio/ transcripts/ SS-V0001_camera_excluded.xlsx  (kept, not delivered)
      <DATA_ROOT>/master_metadata.xlsx   (all videos, rebuilt automatically)
 """
-import json, os, re, shutil, subprocess, time, getpass
+import json, os, re, shutil, subprocess, time, getpass, threading
 from datetime import datetime
 from pathlib import Path
 
@@ -49,9 +49,14 @@ def hms(t):
     t = int(round(t)); return f"{t//3600:02d}:{t%3600//60:02d}:{t%60:02d}"
 
 
-def slug(name, n=40):
-    s = re.sub(r"[^A-Za-z0-9]+", "-", Path(name).stem).strip("-").lower()
-    return s[:n] or "video"
+def slug(name, n=50):
+    """'Desk 5/clinic day 1.mp4' -> 'desk-5-clinic-day-1' (folder name kept so you can trace the source)."""
+    base = re.sub(r"\.[A-Za-z0-9]{2,4}$", "", str(name).replace("\\", "/"))
+    s = re.sub(r"[^A-Za-z0-9]+", "-", base).strip("-").lower()
+    return s[:n].strip("-") or "video"
+
+
+_ID_LOCK = threading.Lock()      # several videos can finish at the same moment (WORKERS > 1)
 
 
 # ---------------------------------------------------------------- settings
@@ -459,6 +464,11 @@ def export(seg, tx, source, video_dir, video_id, info, cfg, pad=0.3, fmt="wav", 
 
 def build_master(root):
     """Combine every video's metadata into <DATA_ROOT>/master_metadata.xlsx (safe to re-run any time)."""
+    with _ID_LOCK:
+        return _build_master(root)
+
+
+def _build_master(root):
     from openpyxl import load_workbook
     keep, cam = [], []
     for vd in sorted((root / "videos").glob("*-V*")):
@@ -507,9 +517,10 @@ def video_folder(cfg, manifest, source_name):
     if manifest.get("video_id") and manifest.get("video_dir") and Path(manifest["video_dir"]).exists():
         return root, manifest["video_id"], Path(manifest["video_dir"])
     _, code = person(cfg)
-    vid = new_video_id(root, code)
-    vdir = root / "videos" / f"{vid}_{slug(source_name)}"
-    vdir.mkdir(parents=True)
+    with _ID_LOCK:
+        vid = new_video_id(root, code)
+        vdir = root / "videos" / f"{vid}_{slug(source_name)}"
+        vdir.mkdir(parents=True)
     return root, vid, vdir
 
 
@@ -539,7 +550,8 @@ def finish(job_dir, seg, tx, source, cfg, manifest, progress=lambda m: None):
     return manifest
 
 
-def process(video, job_dir, cfg, progress=lambda m: None):
+def process(video, job_dir, cfg, progress=lambda m: None, source_label=None):
+    """source_label: how the video is named in folders/Excel, e.g. 'Desk 5/clinic day 1.mp4'."""
     video, job_dir = Path(video), Path(job_dir)
     work = job_dir / "work"; work.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
@@ -576,7 +588,7 @@ def process(video, job_dir, cfg, progress=lambda m: None):
 
     mf = job_dir / "manifest.json"
     manifest = json.loads(rt(mf)) if mf.exists() else {}
-    manifest.update(source=video.name, source_seconds=round(duration(src), 1),
+    manifest.update(source=source_label or video.name, source_seconds=round(duration(src), 1),
                     processing_started=t0,
                     audio_minutes_transcribed=round(duration(src) / 60, 1),
                     speech_to_text="deepgram" if cfg.get("DEEPGRAM_API_KEY") else "local whisper",

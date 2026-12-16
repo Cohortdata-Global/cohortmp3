@@ -13,9 +13,8 @@ import pipeline
 from pipeline import rt, wt
 
 ROOT = Path(__file__).parent
-INBOX, JOBS = ROOT / "inbox", ROOT / "jobs"          # local only: big working files never go to the shared folder
-INBOX.mkdir(exist_ok=True); JOBS.mkdir(exist_ok=True)
-VIDEO_EXT = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4a", ".mp3", ".wav"}
+VIDEO_EXT = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4a", ".mp3", ".wav"}   # accepted by drag & drop
+SCAN_EXT = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".flv", ".wmv"}     # picked up by folder scan
 
 
 def load_cfg():
@@ -26,6 +25,23 @@ def load_cfg():
             if "=" in line and not line.strip().startswith("#"):
                 k, v = line.split("=", 1); cfg.setdefault(k.strip(), v.strip().strip('"').strip("'"))
     return {k: v for k, v in cfg.items() if v}
+
+
+def _dir(cfg, key, default):
+    if not cfg.get(key): return default
+    p = Path(os.path.expanduser(cfg[key]))
+    return p if p.is_absolute() else ROOT / p
+
+
+_C = load_cfg()
+# INBOX_DIR: where your videos are (subfolders included, e.g. E:\ with Desk 5, Desk 7 ...). Videos are
+#            read in place - never moved or copied. JOBS_DIR: working files (~0.6 GB per video hour),
+#            put it on a big drive. Both stay local: only finished files go to DATA_ROOT.
+INBOX, JOBS = _dir(_C, "INBOX_DIR", ROOT / "inbox"), _dir(_C, "JOBS_DIR", ROOT / "jobs")
+JOBS.mkdir(parents=True, exist_ok=True)
+try: INBOX.mkdir(parents=True, exist_ok=True)
+except OSError: pass
+WORKERS = max(1, int(_C.get("WORKERS", "1") or 1))
 
 
 app = FastAPI(title="CohortMP3 Collection Platform")
@@ -45,27 +61,45 @@ def manifest(job):
     return None
 
 
-def worker():  # one video at a time; run more workers on a bigger machine
+def worker():  # WORKERS in .env = how many videos run at the same time (2-3 is fine on a normal PC)
     while True:
         job = work_q.get()
         s = status(job, state="running", step="starting")
         try:
-            m = pipeline.process(JOBS / job / s["file"], JOBS / job, load_cfg(),
-                                 progress=lambda msg: status(job, step=msg))
+            video = Path(s["source_path"]) if s.get("source_path") else JOBS / job / s["file"]
+            if not video.exists():
+                raise RuntimeError(f"video not found: {video} (is the drive connected?)")
+            m = pipeline.process(video, JOBS / job, load_cfg(), progress=lambda msg, j=job: status(j, step=msg),
+                                 source_label=s.get("file"))
             status(job, state="review", step="ready for QA", patients=m["delivered"],
                    camera=m["camera_excluded"], video_id=m["video_id"])
         except Exception as e:
             status(job, state="error", step=str(e)[:500])
 
 
-threading.Thread(target=worker, daemon=True).start()
+for _ in range(WORKERS):
+    threading.Thread(target=worker, daemon=True).start()
 
 
-def new_job(src: Path, move=False):
+def new_job(src: Path, move=False, ref=False, label=None):
+    """ref=True: read the video where it is (no copy). Otherwise copy/move it into the job folder."""
     job = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]; d = JOBS / job; d.mkdir()
-    (shutil.move if move else shutil.copy)(str(src), str(d / src.name))
-    status(job, file=src.name, state="queued", step="queued", created=time.time())
+    if ref:
+        status(job, file=label or src.name, source_path=str(src), state="queued", step="queued", created=time.time())
+    else:
+        (shutil.move if move else shutil.copy)(str(src), str(d / src.name))
+        status(job, file=label or src.name, state="queued", step="queued", created=time.time())
     work_q.put(job); return job
+
+
+def known_sources():
+    out = set()
+    for d in JOBS.iterdir():
+        f = d / "status.json"
+        if f.exists():
+            try: out.add(json.loads(rt(f)).get("source_path"))
+            except Exception: pass
+    return out
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -77,7 +111,8 @@ def config():
     cfg = load_cfg(); name, code = pipeline.person(cfg); root = pipeline.data_root(cfg)
     return {"person": name, "code": code, "data_root": str(root), "data_root_exists": root.exists(),
             "person_set": bool(cfg.get("PERSON_CODE")), "deepgram": bool(cfg.get("DEEPGRAM_API_KEY")),
-            "claude": bool(cfg.get("ANTHROPIC_API_KEY")), "format": cfg.get("OUTPUT_FORMAT", "wav").upper()}
+            "claude": bool(cfg.get("ANTHROPIC_API_KEY")), "format": cfg.get("OUTPUT_FORMAT", "wav").upper(),
+            "inbox": str(INBOX), "jobs_dir": str(JOBS), "workers": WORKERS}
 
 
 @app.post("/api/upload")
@@ -93,9 +128,25 @@ async def upload(files: list[UploadFile] = File(...)):
 
 @app.post("/api/scan")
 def scan():
-    ids = [new_job(p, move=True) for p in sorted(INBOX.iterdir())
-           if p.suffix.lower() in VIDEO_EXT and not p.name.startswith(".up_")]
-    return {"jobs": ids}
+    """Queue every video under INBOX_DIR, all subfolders included, read in place.
+    Safe to click again: videos already queued or done are skipped, only new ones are added."""
+    known, ids, skipped = known_sources(), [], 0
+    # never scan our own working/output folders (they hold WAVs), nor Windows system folders
+    skip_dirs = {str(JOBS.resolve()).lower(), str(pipeline.data_root(load_cfg()).resolve()).lower(),
+                 str((ROOT / ".venv").resolve()).lower()}
+    found = []
+    for dirpath, dirnames, filenames in os.walk(INBOX, onerror=lambda e: None):
+        dirnames[:] = [d for d in dirnames if not d.startswith(("$", ".")) and d != "System Volume Information"
+                       and str(Path(dirpath, d).resolve()).lower() not in skip_dirs]
+        found += [Path(dirpath, f) for f in filenames]
+    for p in sorted(found, key=lambda x: str(x).lower()):
+        if p.suffix.lower() not in SCAN_EXT or p.name.startswith((".up_", "._")):
+            continue
+        if str(p) in known:
+            skipped += 1; continue
+        label = str(p.relative_to(INBOX)).replace("\\", "/")      # e.g. "Desk 5/clinic day 1.mp4"
+        ids.append(new_job(p, ref=True, label=label))
+    return {"jobs": ids, "skipped": skipped, "inbox": str(INBOX)}
 
 
 @app.get("/api/jobs")
@@ -125,7 +176,8 @@ def save_segments(job: str, seg: dict):
 @app.post("/api/jobs/{job}/retry")
 def retry(job: str):
     """Re-run a failed job. Finished steps (e.g. the paid transcript) are reused, not repeated."""
-    (JOBS / job / "work" / "segments.json").unlink(missing_ok=True)
+    if not (JOBS / job / "manifest.json").exists():   # failed before cutting: let Claude try again
+        (JOBS / job / "work" / "segments.json").unlink(missing_ok=True)
     s = status(job, state="queued", step="queued (retry)")
     work_q.put(job); return s
 

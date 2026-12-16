@@ -47,7 +47,8 @@ drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};drop.ondragle
 drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');up(e.dataTransfer.files)};
 async function cfg(){const c=await (await fetch('/api/config')).json();
  $('#cfg').innerHTML=`${esc(c.person)} <b>(${esc(c.code)})</b> · saving to <code>${esc(c.data_root)}</code><br>
- Deepgram ${c.deepgram?'✓':'✗'} · Claude ${c.claude?'✓':'✗'} · ${esc(c.format)}`;
+ Deepgram ${c.deepgram?'✓':'✗'} · Claude ${c.claude?'✓':'✗'} · ${esc(c.format)} · ${c.workers} at a time<br>
+ videos from <code>${esc(c.inbox)}</code>`;
  if(!c.person_set||!c.data_root_exists||!c.claude) $('main').insertAdjacentHTML('beforebegin',`<div class="warnbox" style="margin:16px 28px 0">
  ${!c.person_set?'Set <code>PERSON_NAME</code> and <code>PERSON_CODE</code> (your initials) in <code>.env</code>. ':''}
  ${!c.data_root_exists?'The output folder does not exist yet; it will be created. For the team, set <code>DATA_ROOT</code> to the synced shared folder. ':''}
@@ -56,7 +57,8 @@ function up(files){const fd=new FormData();for(const f of files)fd.append('files
  const x=new XMLHttpRequest();x.open('POST','/api/upload');
  x.upload.onprogress=e=>$('#upl').textContent=`Uploading… ${Math.round(e.loaded/e.total*100)}%`;
  x.onload=()=>{$('#upl').textContent='Queued.';load()};x.send(fd)}
-async function scan(){const r=await (await fetch('/api/scan',{method:'POST'})).json();$('#upl').textContent=`${r.jobs.length} file(s) queued from inbox.`;load()}
+async function scan(){$('#upl').textContent='Scanning folders…';const r=await (await fetch('/api/scan',{method:'POST'})).json();
+ $('#upl').textContent=`${r.jobs.length} new video(s) queued from ${r.inbox}${r.skipped?` · ${r.skipped} already done/queued, skipped`:''}.`;load()}
 async function master(){$('#upl').textContent='Rebuilding master Excel…';const r=await (await fetch('/api/master',{method:'POST'})).json();
  $('#upl').textContent=`master_metadata.xlsx: ${r.patients} patients, ${r.camera_excluded} camera-excluded.`}
 async function load(){const js=await (await fetch('/api/jobs')).json();

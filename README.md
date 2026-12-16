@@ -31,6 +31,12 @@ Excel columns: No · Patient No · Patient Name · Doctor Name · Duration · To
    - `DEEPGRAM_API_KEY` and `ANTHROPIC_API_KEY` (ask the project owner; never share them in chat/email)
 5. Run `bash run.sh` / `run.bat` again → the browser opens at http://localhost:8765
 
+## Big batches (many folders, 100+ hours)
+In `.env`: `INBOX_DIR=E:\` (or the folder holding your video folders), `JOBS_DIR=E:\cohortmp3_jobs`,
+`WORKERS=2`. Click **Scan inbox folder** once: every video in every subfolder is queued and read in place
+(never moved or copied). The folder name is kept, e.g. `SS-V0013_desk-5-clinic-day-1`. Clicking Scan again
+only adds new videos. Leave the app running; check Jobs for any `error` and click **Retry**.
+
 ## Daily use
 - Drag videos onto the page, or copy many into the `inbox/` folder and click **Scan inbox folder**.
 - When a job says **review**: play each patient, fix any start/end time, click **Re-cut with edits**, then **Approve**.
