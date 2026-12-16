@@ -78,12 +78,15 @@ function render(){const {status:s,manifest:m,segments:g}=cur;
  ${legacy?'<div class="warnbox" style="margin-top:10px">Made with the first version. Click <b>Convert to new folders</b> to create audio / transcripts / metadata / camera_excluded and the Excel files.</div>':''}
  <div class="stats"><div><b>${m.delivered??m.patients.length}</b><span>patients for client</span></div>
  <div><b>${cams}</b><span>camera, kept aside</span></div><div><b>${fmt(m.source_seconds)}</b><span>source</span></div>
- <div><b>${fmt(m.kept_seconds)}</b><span>delivered audio</span></div><div><b>${(m.excluded||[]).length}</b><span>cut-out sections</span></div></div>
+ <div><b>${fmt(m.kept_seconds)}</b><span>delivered audio</span></div><div><b>${(m.excluded||[]).length}</b><span>cut-out sections</span></div>
+ <div><b>${m.pii_redaction?m.pii_beeps:'OFF'}</b><span>PII beeps</span></div></div>
+ ${!legacy&&!m.pii_redaction?'<div class="warnbox">PII is NOT beeped in these files. Click <b>Re-cut with edits</b> to add the beeps before sending to the client.</div>':''}
  <table><tr><th>Patient</th><th>Name / doctor</th><th>Topic</th><th>Ranges in video (edit to fix)</th><th>Listen</th><th></th></tr>
  ${m.patients.map(p=>`<tr class="${p.camera?'camrow':''}"><td><b>${esc(p.patient_id||'#'+p.patient)}</b>
    ${p.camera?`<div><span class="pill cam" title="${esc(p.camera_words)}">camera: ${esc(p.camera_words)}</span></div>`:''}</td>
  <td>${esc(p.patient_name||'')}<div class="st">${esc(p.doctor_name||'')}</div></td>
- <td>${esc(p.topic||p.summary||'')}<div class="st">${fmt(p.seconds)}</div></td>
+ <td>${esc(p.topic||p.summary||'')}<div class="st">${fmt(p.seconds)}${p.pii_beeps!=null?` · ${p.pii_beeps} PII beeps`:''}</div>
+   ${p.pii_labels?`<div class="st" title="beeped">${esc(p.pii_labels)}</div>`:''}</td>
  <td>${(byP[p.patient]||[]).map((c,k)=>`<div><input class="t" data-p="${p.patient}" data-k="${k}" data-f="start" value="${fmt(c.start)}"> – <input class="t" data-p="${p.patient}" data-k="${k}" data-f="end" value="${fmt(c.end)}"></div>`).join('')}</td>
  <td><audio controls preload="none" src="/api/jobs/${sel}/file/${p.file}"></audio></td>
  <td><a href="/api/jobs/${sel}/file/${p.transcript||p.file.replace(/\.(mp3|wav)$/,'.txt')}" target="_blank">transcript</a></td></tr>`).join('')}</table>`}

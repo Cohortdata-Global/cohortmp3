@@ -48,6 +48,18 @@ Excel columns: No · Patient No · Patient Name · Doctor Name · Duration · To
 Only finished files go to the shared folder. Videos and working audio stay in `jobs/` on your own computer.
 IDs start with your initials, so two people can never create the same file name.
 
+## PII redaction (beep)
+Names, dates, ages, hospitals/clinics, places, phone numbers, emails, ID/account/card numbers are
+**beeped** in every patient WAV (1 kHz tone) and shown as `[NAME]`, `[LOCATION]`, `[DATE]`… in transcripts.
+The Excel keeps patient and doctor names. Detection comes from the same Deepgram call (no extra API);
+the list of types is `PII_ENTITIES` in `.env`. Everything outside the beeps stays bit-for-bit original.
+
+Videos processed **before** this update have no beeps yet. Add them with:
+```
+python reprocess_all.py          # all jobs on this computer (one extra Deepgram pass each, Claude not called)
+```
+(Windows: first `.venv\Scripts\activate`, Mac: `. .venv/bin/activate`.)
+
 ## Camera filter
 A patient goes to `camera_excluded/` when their conversation contains a word from `CAMERA_WORDS`
 (camera, filming, film crew, on TV, documentary…) **or** Claude says they talk about being filmed.

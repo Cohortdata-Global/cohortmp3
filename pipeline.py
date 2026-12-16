@@ -126,22 +126,130 @@ def extract_audio(video, out_dir, clean_audio=False):
 
 
 # ---------------------------------------------------------------- 2 transcription
-def transcribe_deepgram(audio, api_key, model="nova-3-medical"):
-    """Transcript + speaker labels in one call. Upload a small mp3 to keep it quick."""
+def transcribe_deepgram(audio, api_key, model="nova-3-medical", cfg=None):
+    """ONE Deepgram call gives: transcript + speaker labels + word timings + PII entities.
+    Returns (tx, pii). tx lines keep their words so transcripts can be redacted word by word."""
     mp3 = audio.with_suffix(".upload.mp3")
     run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(audio), "-c:a", "libmp3lame",
          "-b:a", "48k", str(mp3)])
     url = (f"https://api.deepgram.com/v1/listen?model={model}&diarize=true"
-           "&utterances=true&smart_format=true&punctuate=true")
+           "&utterances=true&smart_format=true&punctuate=true&detect_entities=true")
     with open(mp3, "rb") as f:
         r = requests.post(url, data=f, timeout=3600,
                           headers={"Authorization": f"Token {api_key}", "Content-Type": "audio/mpeg"})
     if r.status_code != 200:
         raise RuntimeError(f"Deepgram API {r.status_code}: {r.text[:300]}")
     mp3.unlink(missing_ok=True)
-    return [{"start": round(u["start"], 2), "end": round(u["end"], 2),
-             "speaker": f"S{u.get('speaker', 0)}", "text": u["transcript"]}
-            for u in r.json()["results"].get("utterances", [])]
+    res = r.json()["results"]
+    tx = [{"start": round(u["start"], 2), "end": round(u["end"], 2),
+           "speaker": f"S{u.get('speaker', 0)}", "text": u["transcript"],
+           "words": [[round(w["start"], 3), round(w["end"], 3), w.get("punctuated_word") or w["word"]]
+                     for w in u.get("words", [])]}
+          for u in res.get("utterances", [])]
+    alt = res["channels"][0]["alternatives"][0]
+    return tx, pii_spans(alt.get("words", []), alt.get("entities", []), cfg or {})
+
+
+# ---------------------------------------------------------------- PII (beeped in audio, tagged in transcripts)
+# Deepgram entity labels to remove (client list). A label also matches its subtypes:
+# NAME -> NAME_GIVEN, NAME_FAMILY, NAME_MEDICAL_PROFESSIONAL; LOCATION -> LOCATION_CITY, _ADDRESS, _COUNTRY ...
+# Driver's licence numbers have no own label; Deepgram reports them as NUMERICAL_PII.
+DEFAULT_PII = ("name,date,date_interval,age,organization,phone_number,email_address,location,dob,"
+               "healthcare_number,ssn,account_number,ip_address,credit_card,credit_card_expiration,cvv,"
+               "bank_account,routing_number,passport_number,numerical_pii,url,username,password")
+TITLES = {"doctor", "dr", "dr.", "mr", "mr.", "mrs", "mrs.", "ms", "ms.", "miss", "nurse", "sister", "professor"}
+
+
+def pii_enabled(cfg):
+    return str(cfg.get("PII_REDACTION", "true")).lower() != "false"
+
+
+def pii_spans(words, entities, cfg):
+    """[{start, end, label, text}] in seconds of the source audio, for the entity types we must remove."""
+    want = [w.strip().upper() for w in cfg.get("PII_ENTITIES", DEFAULT_PII).split(",") if w.strip()]
+    out = []
+    for e in entities:
+        lab = e.get("label", "").upper()
+        if not any(lab == w or lab.startswith(w + "_") for w in want):
+            continue
+        s, en = int(e["start_word"]), min(int(e["end_word"]), len(words))   # end_word is exclusive
+        ws = words[s:en]
+        while ws and ws[0]["word"].lower().strip(".") in TITLES and len(ws) > 1:   # keep "Doctor" audible
+            ws = ws[1:]
+        if not ws:
+            continue
+        out.append({"start": round(ws[0]["start"], 3), "end": round(ws[-1]["end"], 3),
+                    "label": lab.split("_")[0] if lab.startswith(("NAME", "LOCATION")) else lab,
+                    "text": " ".join(w.get("punctuated_word") or w["word"] for w in ws)})
+    return sorted(out, key=lambda x: x["start"])
+
+
+def apply_beeps(wav_path, spans, cfg):
+    """Replace each [start, end] (seconds within this file) with a censor beep, in place.
+    Everything outside the spans stays bit-for-bit original."""
+    import wave
+    import numpy as np
+    if not spans:
+        return 0
+    pad = float(cfg.get("PII_PAD_MS", 80)) / 1000
+    hz = float(cfg.get("BEEP_HZ", 1000))
+    amp = 10 ** (float(cfg.get("BEEP_DBFS", -14)) / 20)
+    with wave.open(str(wav_path), "rb") as w:
+        p = w.getparams(); raw = w.readframes(p.nframes)
+    if p.sampwidth != 2:
+        raise RuntimeError("beep needs 16-bit WAV")
+    a = np.frombuffer(raw, dtype=np.int16).reshape(-1, p.nchannels).copy()
+    n, sr, done = len(a), p.framerate, 0
+    for s, e in spans:
+        i0, i1 = max(0, int((s - pad) * sr)), min(n, int((e + pad) * sr))
+        if i1 - i0 < 10:
+            continue
+        t = np.arange(i1 - i0) / sr
+        tone = np.sin(2 * np.pi * hz * t) * amp * 32767
+        f = min(int(0.005 * sr), (i1 - i0) // 2)                     # 5 ms fade, no clicks
+        if f:
+            ramp = np.linspace(0, 1, f); tone[:f] *= ramp; tone[-f:] *= ramp[::-1]
+        a[i0:i1, :] = tone.astype(np.int16)[:, None]
+        done += 1
+    with wave.open(str(wav_path), "wb") as w:
+        w.setparams(p); w.writeframes(a.tobytes())
+    return done
+
+
+def redact_line(t, spans):
+    """Transcript line with PII words replaced by [NAME], [LOCATION], [DATE] ..."""
+    if not spans or not t.get("words"):
+        return t["text"]
+    out, last = [], None
+    for ws, we, word in t["words"]:
+        hit = next((sp for sp in spans if ws < sp["end"] + 0.02 and we > sp["start"] - 0.02), None)
+        if hit:
+            if last is not hit: out.append(f"[{hit['label']}]")
+            last = hit
+        else:
+            out.append(word); last = None
+    return " ".join(out)
+
+
+def ensure_pii(work, source, cfg, progress=lambda m: None):
+    """PII spans for this job. Jobs made before redaction existed get one new Deepgram pass
+    (the transcript is replaced by the new one, which carries word timings)."""
+    pf = work / "pii.json"
+    if pf.exists():
+        return json.loads(rt(pf))
+    if not cfg.get("DEEPGRAM_API_KEY"):
+        raise RuntimeError("PII redaction needs DEEPGRAM_API_KEY (or set PII_REDACTION=false in .env)")
+    progress("finding names, dates, places to beep (Deepgram)")
+    raw = work / "audio_16k_pii.wav"
+    run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(source), "-ac", "1", "-ar", "16000",
+         "-c:a", "pcm_s16le", str(raw)])
+    tx, pii = transcribe_deepgram(raw, cfg["DEEPGRAM_API_KEY"], cfg.get("DEEPGRAM_MODEL", "nova-3-medical"), cfg)
+    raw.unlink(missing_ok=True)
+    txf = work / "transcript.json"
+    if txf.exists() and not (work / "transcript_before_pii.json").exists():
+        shutil.copy(txf, work / "transcript_before_pii.json")
+    wt(txf, json.dumps(tx)); wt(pf, json.dumps(pii, indent=1))
+    return pii
 
 
 def transcribe_local(audio, work, model="base.en", progress=None):
@@ -272,9 +380,10 @@ def write_xlsx(path, rows, video_info, extra=None):
     tmp = Path(str(path) + ".tmp"); wb.save(tmp); os.replace(tmp, path)
 
 
-def export(seg, tx, source, video_dir, video_id, info, cfg, pad=0.3, fmt="wav", tmp_dir=None):
-    """Cut each patient's ranges from `source`, join them into one file per patient, run the
-    camera filter and write audio/ transcripts/ metadata/ camera_excluded/ under video_dir."""
+def export(seg, tx, source, video_dir, video_id, info, cfg, pad=0.3, fmt="wav", tmp_dir=None, pii=None):
+    """Cut each patient's ranges from `source`, beep PII, join them into one file per patient, run the
+    camera filter and write audio/ transcripts/ metadata/ camera_excluded/ under video_dir.
+    pii: list of {start,end,label,text} in source seconds (None = no redaction)."""
     D = {"audio": video_dir / "audio", "tx": video_dir / "transcripts", "meta": video_dir / "metadata",
          "cam": video_dir / "camera_excluded"}
     D["cam_audio"], D["cam_tx"] = D["cam"] / "audio", D["cam"] / "transcripts"
@@ -298,12 +407,16 @@ def export(seg, tx, source, video_dir, video_id, info, cfg, pad=0.3, fmt="wav", 
                                                                      if c.get("filming_quote")), "") or "mentioned")[:60] + ")"})
         is_cam = bool(hits)
         adir, tdir = (D["cam_audio"], D["cam_tx"]) if is_cam else (D["audio"], D["tx"])
-        parts = []
+        parts, beeps, beep_items = [], 0, []
         for k, c in enumerate(ranges):
             s, e = max(0, float(c["start"]) - pad), min(total, float(c["end"]) + pad)
             part = tmp / f"{pid}_part{k}.wav"
             run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", f"{s:.3f}", "-to", f"{e:.3f}",
                  "-i", str(source), "-c:a", "pcm_s16le", str(part)])
+            if pii:   # spans inside this piece, shifted to the piece's own clock
+                inside = [sp for sp in pii if sp["end"] > s and sp["start"] < e]
+                beeps += apply_beeps(part, [(max(0, sp["start"] - s), sp["end"] - s) for sp in inside], cfg)
+                beep_items += inside
             parts.append(part)
         lst = tmp / f"{pid}_concat.txt"
         wt(lst, "".join(f"file '{x.name}'\n" for x in parts))
@@ -313,7 +426,8 @@ def export(seg, tx, source, video_dir, video_id, info, cfg, pad=0.3, fmt="wav", 
         for x in parts: x.unlink()
         lst.unlink()
         wt(tdir / f"{pid}.txt", "\n".join(
-            f"[{hms(t['start'])}]{(' '+t['speaker']) if t.get('speaker') else ''} {t['text']}" for t in lines))
+            f"[{hms(t['start'])}]{(' '+t['speaker']) if t.get('speaker') else ''} {redact_line(t, beep_items)}"
+            for t in lines))
         pname, dname, topic = names_and_topic(ranges[0])
         secs = round(duration(out), 1)
         rows.append({"patient": p, "patient_id": pid, "file": str(out.relative_to(video_dir)).replace("\\", "/"),
@@ -322,7 +436,8 @@ def export(seg, tx, source, video_dir, video_id, info, cfg, pad=0.3, fmt="wav", 
                      "ranges": [[float(c["start"]), float(c["end"])] for c in ranges],
                      "source_start": hms(float(ranges[0]["start"])), "source_end": hms(float(ranges[-1]["end"])),
                      "seconds": secs, "patient_name": pname, "doctor_name": dname, "topic": topic,
-                     "confidence": ranges[0].get("confidence")})
+                     "confidence": ranges[0].get("confidence"),
+                     "pii_beeps": beeps, "pii_labels": ", ".join(sorted({b["label"].lower() for b in beep_items}))})
     shutil.rmtree(tmp, ignore_errors=True)
 
     def xl(rs):
@@ -333,7 +448,9 @@ def export(seg, tx, source, video_dir, video_id, info, cfg, pad=0.3, fmt="wav", 
                 for i, r in enumerate(rs, 1)]
     keep = [r for r in rows if not r["camera"]]; cam = [r for r in rows if r["camera"]]
     vinfo = dict(info, **{"Video ID": video_id, "Patients delivered": len(keep), "Camera excluded": len(cam),
-                          "Delivered audio": hms(sum(r["seconds"] for r in keep))})
+                          "Delivered audio": hms(sum(r["seconds"] for r in keep)),
+                          "PII redaction": (f"on - {sum(r['pii_beeps'] for r in rows)} beeps" if pii is not None
+                                            else "OFF - audio NOT redacted")})
     write_xlsx(D["meta"] / f"{video_id}_metadata.xlsx", xl(keep), vinfo)
     write_xlsx(D["cam"] / f"{video_id}_camera_excluded.xlsx", xl(cam), vinfo,
                extra=["Camera words", "Start in video", "End in video"])
@@ -396,17 +513,24 @@ def video_folder(cfg, manifest, source_name):
     return root, vid, vdir
 
 
-def finish(job_dir, seg, tx, source, cfg, manifest):
-    """Export + metadata + master sheet. Used by the first run and by every re-cut."""
+def finish(job_dir, seg, tx, source, cfg, manifest, progress=lambda m: None):
+    """Export + PII beeps + metadata + master sheet. Used by the first run and by every re-cut."""
     fmt = cfg.get("OUTPUT_FORMAT", "wav").lower()
+    work = Path(job_dir) / "work"
+    pii = None
+    if pii_enabled(cfg):
+        pii = ensure_pii(work, source, cfg, progress)
+        tx = json.loads(rt(work / "transcript.json"))   # may have been refreshed with word timings
+    progress("cutting patient files + PII beeps + camera filter + Excel")
     root, vid, vdir = video_folder(cfg, manifest, manifest.get("source", "video"))
     pname, code = person(cfg)
     info = {"Source video": manifest.get("source"), "Processed by": f"{pname} ({code})",
             "Processed on": datetime.now().strftime("%Y-%m-%d %H:%M"),
             "Source length": hms(manifest.get("source_seconds", 0))}
-    rows = export(seg, tx, source, vdir, vid, info, cfg, fmt=fmt, tmp_dir=Path(job_dir) / "work" / "tmp")
+    rows = export(seg, tx, source, vdir, vid, info, cfg, fmt=fmt, tmp_dir=work / "tmp", pii=pii)
     keep = [r for r in rows if not r["camera"]]
     manifest.update(video_id=vid, video_dir=str(vdir), data_root=str(root), format=fmt, patients=rows,
+                    pii_redaction=pii is not None, pii_beeps=sum(r["pii_beeps"] for r in rows),
                     excluded=seg.get("excluded", []),
                     delivered=len(keep), camera_excluded=len(rows) - len(keep),
                     kept_seconds=round(sum(r["seconds"] for r in keep), 1))
@@ -431,8 +555,9 @@ def process(video, job_dir, cfg, progress=lambda m: None):
         tx = json.loads(rt(txf))
     else:
         if cfg.get("DEEPGRAM_API_KEY"):
-            progress("transcribing + speaker labels (Deepgram)")
-            tx = transcribe_deepgram(raw, cfg["DEEPGRAM_API_KEY"], cfg.get("DEEPGRAM_MODEL", "nova-3-medical"))
+            progress("transcribing + speaker labels + PII detection (Deepgram)")
+            tx, pii = transcribe_deepgram(raw, cfg["DEEPGRAM_API_KEY"], cfg.get("DEEPGRAM_MODEL", "nova-3-medical"), cfg)
+            wt(work / "pii.json", json.dumps(pii, indent=1))
         else:
             progress("transcribing (local Whisper)")
             tx = transcribe_local(raw, work, cfg.get("WHISPER_MODEL", "base.en"), progress)
@@ -449,7 +574,6 @@ def process(video, job_dir, cfg, progress=lambda m: None):
         seg = segment_heuristic(tx)
     wt(segf, json.dumps(seg, indent=1))
 
-    progress("cutting patient files + camera filter + Excel")
     mf = job_dir / "manifest.json"
     manifest = json.loads(rt(mf)) if mf.exists() else {}
     manifest.update(source=video.name, source_seconds=round(duration(src), 1),
@@ -457,7 +581,7 @@ def process(video, job_dir, cfg, progress=lambda m: None):
                     audio_minutes_transcribed=round(duration(src) / 60, 1),
                     speech_to_text="deepgram" if cfg.get("DEEPGRAM_API_KEY") else "local whisper",
                     claude_usage=seg.get("claude_usage"))
-    manifest = finish(job_dir, seg, tx, src, cfg, manifest)
+    manifest = finish(job_dir, seg, tx, src, cfg, manifest, progress)
     manifest["processing_seconds"] = round(time.time() - t0, 1)
     wt(mf, json.dumps(manifest, indent=1))
     raw.unlink(missing_ok=True)
@@ -465,8 +589,9 @@ def process(video, job_dir, cfg, progress=lambda m: None):
     return manifest
 
 
-def reexport(job_dir, seg, cfg):
-    """Called from the review screen after a human fixes boundaries."""
+def reexport(job_dir, seg, cfg, progress=lambda m: None):
+    """Called from the review screen after a human fixes boundaries, and by reprocess_all.py.
+    Jobs made before PII redaction existed get their beeps added here (one extra Deepgram pass)."""
     job_dir = Path(job_dir); work = job_dir / "work"
     wt(work / "segments.json", json.dumps(seg, indent=1))
     tx = json.loads(rt(work / "transcript.json"))
@@ -477,7 +602,7 @@ def reexport(job_dir, seg, cfg):
         old = job_dir / "output" / "manifest.json"
         if old.exists():
             o = json.loads(rt(old)); manifest.update(source=o.get("source"), source_seconds=o.get("source_seconds"))
-    manifest = finish(job_dir, seg, tx, src, cfg, manifest)
+    manifest = finish(job_dir, seg, tx, src, cfg, manifest, progress)
     manifest["reviewed"] = True
     wt(mf, json.dumps(manifest, indent=1))
     return manifest
